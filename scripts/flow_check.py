@@ -10,6 +10,7 @@ Usage: python3 scripts/flow_check.py <path-to-repo>
 import json
 import re
 import os
+import subprocess
 import sys
 from pathlib import Path
 try:
@@ -24,7 +25,6 @@ except ImportError:  # автономная копия в проекте без 
 
     fp = _NS(
         factory_home=lambda: _fp_env("AI_FACTORY_HOME", "~/ai-factory"),
-        hermes_home=lambda: _fp_env("HERMES_HOME", "~/.hermes"),
         state_dir=lambda: _fp_env("AF_STATE_DIR", "~/.hermes/state"),
         flowctl_state_path=lambda: _fp_env(
             "AF_STATE_DIR", "~/.hermes/state") / "flowctl_state.json",
@@ -369,6 +369,199 @@ def map_verdict_ok(repo: Path, change_id: str) -> tuple[bool, str]:
     return False, ", ".join(rf.name for rf in files)
 
 
+# --- SLA-гейты (change sla-budgets-1: FR-6..FR-9, design D6/D7) -------------
+# ops/sla/budgets.json валидируется по схеме sla-budgets/1 (одна трактовка —
+# scripts/sla_budgets.py, design D4); у пакетов, упоминающих сервисы из
+# budgets.json, design обязан нести блок ## SLA с трассировкой бюджетов (FR-7),
+# актуальная итерация architecture-ревью — строку SLA: (FR-8). Fallback I3
+# (FR-9): файла нет или services пуст — все SLA-правила молчат; неразбираемый
+# JSON fallback не активирует (FLOW-ERROR, design D7, NFR-5).
+SLA_BUDGETS_REL = "ops/sla/budgets.json"
+SLA_BLOCK_RE = re.compile(r"^##\s+SLA\b", re.M)
+SLA_TRACE_RE_TMPL = (r"^[-*]\s*{bid}\s*[—–:-]\s*"
+                     r"(соблюдается|конфликт|не применим)\b")
+SLA_REVIEW_LINE_RE = re.compile(
+    # регистронезависимый ТОЛЬКО ключ (design D6); значение — case-sensitive:
+    # `SLA: ПРОВЕРЕНО` не вердикт (review-impl-001 #2)
+    r"^[Ss][Ll][Aa]:\s*(проверено|n/a|конфликт\s*[—–-]\s*\S+)", re.M)
+
+
+def sla_parse_budgets(repo: Path) -> tuple[object | None, str | None]:
+    """(data, причина-парсинга) для ops/sla/budgets.json; файла нет → (None, None)."""
+    path = repo / SLA_BUDGETS_REL
+    if not path.is_file():
+        return None, None
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def _load_sla_validator(base: Path | None = None) -> object | None:
+    """Загрузить валидатор схемы sla-budgets/1 — соседний файл sla_budgets.py
+    рядом с flow_check.py (design D4: одна трактовка схемы).
+
+    Не statement-import и не import-механизм по имени: sla_budgets.py
+    ставится в проект только с factory_init --with-sla (спека artifacts,
+    сценарий «Без --with-sla SLA-файлы не ставятся»), поэтому статический
+    импорт в копируемом flow_check нарушил бы инвариант BUG-026
+    (TC-BUG-026-001: копируемый скрипт приносит свои импорты). Файла нет —
+    не падение, а None: вызывающий решает fail-closed (NFR-5).
+    """
+    path = (base or Path(__file__).resolve().parent) / "sla_budgets.py"
+    if not path.is_file():
+        return None
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sla_budgets", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def sla_fallback_silent(data: object) -> bool:
+    """Fallback I3 (FR-9): services отсутствует/пуст/не список — молчание.
+
+    Приоритет fallback над валидацией (design D7): чужая schema и прочие
+    несоответствия файла при пустых services не проверяются.
+    """
+    services = data.get("services") if isinstance(data, dict) else None
+    return not isinstance(services, list) or not services
+
+
+def sla_service_ids(data: object) -> list[str]:
+    """ID сервисов в порядке файла (строковые id; мусор пропускается)."""
+    if not isinstance(data, dict):
+        return []
+    return [s["id"] for s in data.get("services", [])
+            if isinstance(s, dict) and isinstance(s.get("id"), str)]
+
+
+def sla_loadtest_problems(repo: Path, data: object) -> list[str]:
+    """Бюджеты tier=loadtest без файла-сценария НТ (M-2).
+
+    Проверка с контекстом репо (tests/**), поэтому у гейта, не у валидатора.
+    Сценарий ищется по подстроке loadtest в ИМЕНИ ФАЙЛА (basename) внутри
+    tests/ — спека deterministic-flow: «файл с loadtest в имени»
+    (review-impl-001 #3: совпадение по имени каталога не засчитывается).
+    """
+    problems: list[str] = []
+    tests_dir = repo / "tests"
+    has_scenario = tests_dir.is_dir() and any(
+        p.is_file() and "loadtest" in p.name.lower()
+        for p in tests_dir.rglob("*"))
+    if has_scenario:
+        return problems
+    services = data.get("services", []) if isinstance(data, dict) else []
+    for svc in services:
+        if not isinstance(svc, dict):
+            continue
+        for budget in svc.get("budgets") or []:
+            if isinstance(budget, dict) and budget.get("tier") == "loadtest":
+                problems.append(
+                    f"{svc.get('id')}/{budget.get('metric')}: tier loadtest без "
+                    "файла-сценария НТ — нет файла tests/** с loadtest в имени "
+                    "файла (матрица design D2, M-2)")
+    return problems
+
+
+def sla_affected_services(impact_text: str, service_ids: list[str]) -> list[str]:
+    """Затронутые сервисы: id из budgets.json, встреченные в impact.md.
+
+    Word-boundary-матч, регистр как в файле (research §7: глаголы/склонения
+    не матчатся; ложные срабатывания на подстроках ловятся калибровкой).
+    """
+    return [sid for sid in service_ids
+            if re.search(rf"\b{re.escape(sid)}\b", impact_text)]
+
+
+def sla_budget_ids(data: object, service_ids: list[str]) -> list[str]:
+    """ID бюджетов затронутых сервисов в порядке файла."""
+    ids: list[str] = []
+    services = data.get("services", []) if isinstance(data, dict) else []
+    for svc in services:
+        if not isinstance(svc, dict) or svc.get("id") not in service_ids:
+            continue
+        for budget in svc.get("budgets") or []:
+            if isinstance(budget, dict) and isinstance(budget.get("metric"), str):
+                ids.append(f"{svc.get('id')}/{budget['metric']}")
+    return ids
+
+
+def sla_section_problems(design_text: str,
+                         budget_ids: list[str]) -> tuple[list[str], list[str]]:
+    """(проблемы трассировки, ID со статусом «конфликт») по design.md (FR-7).
+
+    Блок ## SLA — от заголовка до следующего заголовка ##; каждый бюджет
+    обязан нести строку `- <id> — соблюдается|конфликт|не применим`.
+    """
+    head = SLA_BLOCK_RE.search(design_text)
+    if head is None:
+        return ([f"нет блока ## SLA в design.md — не трассированы: "
+                 f"{', '.join(budget_ids[:5])}"], [])
+    nxt = design_text.find("\n## ", head.end())
+    block = design_text[head.end(): nxt if nxt != -1 else len(design_text)]
+    missing: list[str] = []
+    conflicts: list[str] = []
+    for bid in budget_ids:
+        line = re.search(SLA_TRACE_RE_TMPL.format(bid=re.escape(bid)),
+                         block, re.M)
+        if line is None:
+            missing.append(bid)
+        elif line.group(1) == "конфликт":
+            conflicts.append(bid)
+    problems = [f"нет трассировки бюджета {bid} в блоке ## SLA (формат: "
+                f"- {bid} — соблюдается | конфликт | не применим)"
+                for bid in missing]
+    return problems, conflicts
+
+
+def sla_conflict_diff_status(repo: Path) -> tuple[bool, str]:
+    """(дифф пакета правит budgets.json?, причина если неопределимо).
+
+    База сравнения — merge-base HEAD с origin/main; дифф только по
+    ops/sla/budgets.json. Fail-closed (NFR-5): git или база недоступны →
+    (False, причина) — вызывающий превращает это в FLOW-ERROR.
+    """
+    try:
+        base = subprocess.run(
+            ["git", "-C", str(repo), "merge-base", "HEAD", "origin/main"],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"git недоступен ({exc})"
+    if base.returncode != 0:
+        detail = (base.stderr or base.stdout).strip()[:120]
+        return False, (f"git merge-base HEAD origin/main не определил базу "
+                       f"({detail or 'нет origin/main?'})")
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff", "--name-only", base.stdout.strip(),
+         "HEAD", "--", SLA_BUDGETS_REL],
+        capture_output=True, text=True, timeout=30)
+    if diff.returncode != 0:
+        return False, f"git diff не выполнился ({diff.stderr.strip()[:120]})"
+    return bool(diff.stdout.strip()), ""
+
+
+def sla_review_line_ok(repo: Path, change_id: str) -> tuple[bool, str]:
+    """(ок, имя файла без строки SLA) по architecture-ревью change (FR-8).
+
+    Смотрится только актуальная итерация (max NNN, как map_verdict_ok,
+    BUG-AF-RECHECK-003): поздний return отменяет старую строку SLA.
+    Ревью нет вовсе — no-op (порядок стадии держат ворота архитектора).
+    """
+    rev_dir = repo / "test-model" / "reviews" / change_id
+    files = sorted(rev_dir.glob("review-*-architecture.md")) \
+        if rev_dir.is_dir() else []
+    if not files:
+        return True, ""
+    latest = files[-1]
+    if SLA_REVIEW_LINE_RE.search(latest.read_text(encoding="utf-8",
+                                                  errors="replace")):
+        return True, ""
+    return False, latest.name
+
+
 # --- J66: раскладка автотестов (спека qa-pipeline, «Раскладка автотестов») ---
 # tests/unit — dev; tests/api|web|integration (+ smoke_cross, archive) —
 # qa_automation. Строгость — test-model/test-layout.json {"mode": ...}:
@@ -696,6 +889,78 @@ def check(repo: Path) -> int:
             break
     if active_changes and not sdd.is_file() and change_sdd is None:
         errors += errs("активный change-пакет без sdd.md (контракт 2)")
+
+    # --- SLA-гейты (change sla-budgets-1, FR-6..FR-9; design D6/D7) ----------
+    # Fallback I3 (FR-9): нет budgets.json или services пуст — молчание.
+    sla_data, sla_parse_err = sla_parse_budgets(repo)
+    if sla_parse_err is not None:
+        errors += errs(
+            f"SLA_BUDGETS_INVALID: {SLA_BUDGETS_REL} не разбирается "
+            f"({sla_parse_err[:120]}) — неразбираемый JSON fallback I3 не "
+            "активирует (design D7, NFR-5)")
+    elif not sla_fallback_silent(sla_data):
+        # Валидатор — единая трактовка схемы (design D4); без него
+        # fail-closed (NFR-5): файл без проверки красным не проходит.
+        sla_validator = _load_sla_validator()
+        if sla_validator is None:
+            errors += errs(
+                f"SLA_BUDGETS_INVALID: {SLA_BUDGETS_REL} есть, но валидатор "
+                "sla_budgets.py не найден рядом с flow_check — проверка "
+                "невозможна; установи: python3 scripts/factory_init.py "
+                "--target . --with-sla (fail-closed, NFR-5)")
+        else:
+            sla_problems = sla_validator.validate(sla_data)
+            sla_problems += sla_loadtest_problems(repo, sla_data)
+            if sla_problems:
+                shown = "; ".join(sla_problems[:5])
+                extra = len(sla_problems) - 5
+                errors += errs(
+                    f"SLA_BUDGETS_INVALID: {SLA_BUDGETS_REL} — {shown}"
+                    + (f" (и еще {extra})" if extra > 0 else ""))
+        service_ids = sla_service_ids(sla_data)
+        for d in active_changes:
+            impact_f = d / "impact.md"
+            if not impact_f.is_file() or not service_ids:
+                continue
+            affected = sla_affected_services(
+                impact_f.read_text(encoding="utf-8", errors="replace"),
+                service_ids)
+            if not affected:
+                continue  # нет пересечения сервисов → no-op (FR-7)
+            design_f = d / "design.md"
+            design_text = (design_f.read_text(encoding="utf-8", errors="replace")
+                           if design_f.is_file() else "")
+            sec_problems, conflicts = sla_section_problems(
+                design_text, sla_budget_ids(sla_data, affected))
+            if sec_problems:
+                errors += errs(
+                    f"SLA_SECTION_MISSING: openspec/changes/{d.name}: "
+                    + "; ".join(sec_problems[:5]))
+            if conflicts:
+                touched, cause = sla_conflict_diff_status(repo)
+                if not touched:
+                    if cause:
+                        conflict_msg = (f"статус «конфликт» у "
+                                        f"{', '.join(conflicts[:5])}, дифф не "
+                                        f"проверяем: {cause} (fail-closed, NFR-5)")
+                    else:
+                        conflict_msg = (f"статус «конфликт» у "
+                                        f"{', '.join(conflicts[:5])}, но дифф "
+                                        f"пакета не правит {SLA_BUDGETS_REL} — "
+                                        "пересмотр SLA обязан изменить машинный "
+                                        "артефакт (FR-7)")
+                    errors += errs(
+                        f"SLA_SECTION_MISSING: openspec/changes/{d.name}: "
+                        + conflict_msg)
+            # FR-8: в SLA-условии (пересечение непусто) актуальная итерация
+            # architecture-ревью обязана нести строку SLA:; ревью нет — no-op.
+            review_ok, review_file = sla_review_line_ok(repo, d.name)
+            if not review_ok:
+                errors += errs(
+                    f"SLA_REVIEW_MISSING: openspec/changes/{d.name}: в "
+                    f"test-model/reviews/{d.name}/{review_file} (актуальная "
+                    "итерация) нет строки SLA: проверено | n/a | конфликт — <решение>"
+                )
 
     # --- Спеки: каждый Requirement должен иметь сценарий ---
     specs_dir = openspec / "specs"
